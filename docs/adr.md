@@ -1603,16 +1603,69 @@ Download via `Xenova/e5-base-v2`, which ships a self-contained ONNX export (~440
 - **+** Single encoder — no separate query-encoder model path needed (contrast with [Decision 20](#decision-20-medcpt-dual-encoder-as-an-alternative-embedding-model)).
 - **−** ~440MB on disk vs L6-v2's ~90MB.
 - **−** Slower per-record embedding than L6-v2 (~5× the parameters: 110M vs 22M). Bounded by querystore's per-patient projection (lazy indexing on chart open), not paid on every query.
-- **−** Quality on this path is judged by end-to-end LLM-answer correctness rather than the recall@K eval baseline that drives Decisions 19–21. A separate eval harness for the LLM-as-filter path is future work.
+- **−** Quality on this path is judged by end-to-end LLM-answer correctness rather than the recall@K eval baseline that drives Decisions 19–21. A separate eval harness for the LLM-as-filter path is delivered in [Decision 23](#decision-23-honest-eval-harness-for-the-llm-as-filter-path-focus-set-score-gating-rejected).
+
+## Decision 23: Honest eval harness for the LLM-as-filter path (focus-set score-gating rejected)
+
+### Context
+
+[Decision 22](#decision-22-e5-base-v2-for-the-querystore-backed-retrieval-path) noted as a trade-off that quality on the querystore + LLM-as-filter path was judged only by ad-hoc end-to-end inspection, and that "a separate eval harness for the LLM-as-filter path is future work." This decision delivers that harness and records what it measured.
+
+The querystore focus path (`QueryStoreChartBuilder` → `searchByPatient(uuid, query, topK=30)`) has no relevance gate — it always returns the 30 nearest neighbours, even when nothing in the chart is about the query. The open question was whether the residual "mild drift" (the small local model citing clinically-adjacent but off-topic records) could be reduced by making that top-30 focus set *cleaner*.
+
+### The eval harness (honest drift metric)
+
+`eval/drift-metric/` scores answer quality on a fixed set (4 reference-demo patients × 8 scope queries = 32 cells) by comparing the **cited record UUIDs** in each response against a **human-adjudicated gold set** of on-topic UUIDs per cell — yielding per-cell precision / recall / F1 (present topics) and abstention correctness (absent topics).
+
+The prior ad-hoc scorer keyed "drift" off a hardcoded list of off-topic *terms* derived from one model's known mistakes, so it was blind to any other model's novel drift. The UUID-gold approach is honest by construction — it cannot inherit a single model's blind spot. Validation: the keyword scorer rated a Gemma-4-E4B swap a large win (6→1 flagged drift); the honest metric showed E4B slightly **worse** on every axis (below). The keyword scorer also *passed* an E2B answer that cited *Fracture of cervical vertebra / Assault by firearm / neonatal encephalopathy* under "cardiac problems" (cited UUIDs its term-list didn't know); the honest metric scored that cell precision 0.00.
+
+### Finding 1 — a cosine relevance gate on the focus set is not justified
+
+Per-record kNN cosine (reconstructed faithfully through the production embed path) was measured for all 32 focus sets:
+
+- **The premise holds**: the top-30 is noisy — present-topic on-topic fraction median ≈ 0.17 (~83% noise).
+- **But retrieval is not mis-ranking**: the best on-topic record is at rank 1–3 in all 21 present cells (top-5 = 21/21). The hybrid (BM25 + concept-description indexing + vector RRF) already surfaces the answer to the top; the noise is in the tail.
+- **Signal and noise are cosine-inseparable for the records that matter**: bare lab values and conditions overshadowed by vitals sit *inside or below* the off-topic band — e.g. a patient's `Blood urea nitrogen` is the **lowest** cosine of all 30 for "kidney problems" (below off-topic `Heartburn` / `Hypertensive retinopathy`), and `Troponin T` sits below every blood-pressure reading for "cardiac". A single threshold that keeps these on-topic records keeps the noise; one that drops the noise drops them. Only 1 of 5 evaluable present-topic queries admits a clean threshold; a single global threshold passes 9/21 cells.
+
+A cosine gate would regress toward pure-vector ranking and delete exactly the records BM25/description-indexing rescued ([Decisions 21](#decision-21-concept-name-re-ranking-for-subword-tokenized-queries)–22). **"Clean the top-30 by score-gating" is dead on this corpus** — the same removal-by-wrong-score failure family as the reverted cross-encoder rerank, top-K reduction, and dedup experiments.
+
+### Finding 2 — the residual drift is the small-model clinical-relatedness ceiling
+
+Per-citation adjudication decomposes the residual drift into: absent-topic abstention failures (largely handled by the shipped abstention-grounding prompt fix); in-focus noise-tail citations (un-gateable, per Finding 1); and out-of-focus full-chart scavenging (the model citing off-topic records the retrieval correctly ranked *out*, via the prompt's "also include other records from the chart" recall clause). Every in-constraint lever for the scavenging mode is already exhausted (citation-provenance enforcement and prompt-tightening both regressed recall) or requires a forbidden hardcoded medical taxonomy (ICD-10 chapter tags cleared the gate but were rejected under the no-hardcode constraint). The genuinely-wrong, in-constraint-fixable drift is ≈ 3/32.
+
+### Finding 3 — a bigger same-family model does not help
+
+A/B at identical serving parameters, scored by the honest metric:
+
+| model | mean F1 | abstention acc | off-topic citations |
+|---|---|---|---|
+| Gemma-4-E2B | **0.538** | **0.82** (9/11) | **76** |
+| Gemma-4-E4B | 0.504 | 0.73 (8/11) | 82 |
+
+E4B (2× effective params) is slightly worse on every axis — it *relocates* failures (fixes some cells, breaks others, invents two new "programs → appointments/visit" abstention failures, and explodes one cell to 54 off-topic citations) rather than reducing the drift class. The associative-drift / abstention-failure / over-citation behaviour is a property of this small-model family, not an E2B-specific deficit.
+
+### Decision
+
+1. Adopt `eval/drift-metric/` as the eval harness for the querystore + LLM-as-filter path (resolving Decision 22's future-work item). Score model/pipeline changes against the human UUID gold, not keyword term-lists.
+2. Do not re-attempt score-gating the querystore focus set, nor a bigger same-family answer model, without new evidence — both are measured dead.
+3. The one remaining in-constraint lever is fine-tuning the small model on the relevance/abstention judgment (the category signal that worked as ICD tags, learned as weights rather than a hardcoded table), gated on extending the gold into training data. Tracked under Planned future work.
+
+### Limitations of the harness (v1)
+
+- Recall is measured over the focus-30-anchored on-topic set plus adjudicated out-of-focus on-topic records (an *expanding* gold), so it does not penalise on-topic records that no evaluated model has cited and that fall outside the top-30 — a retrieval-recall concern, separate from the LLM drift it targets.
+- The on/off-topic standard embeds judgment calls (e.g. raw BP/pulse/SpO2 vitals are scored off-topic for "heart problems" — a reading is not a cardiac condition); explicit and adjustable by editing the gold. F1 and abstention are far less sensitive to this than the raw drift count.
+- The gold is fixed to these 32 cells; new patients/queries require fresh adjudication.
 
 ## Known limitations
 
 - **Counting questions**: LLMs are unreliable at precise counting tasks (e.g., "how many weight records in the last 10 years?"). The model may undercount or overcount even when all relevant records are provided. Larger, more capable models perform better at counting but are still not perfectly reliable. This is a fundamental limitation of LLM inference, not a retrieval issue. Questions that require exact counts are better suited to structured queries.
+- **Residual answer drift on the small local model**: on the querystore + LLM-as-filter path the small local model (Gemma-4-E2B) occasionally cites a clinically-adjacent but off-topic record (≈3/32 eval cells after the abstention-grounding fix). This is a model clinical-relatedness ceiling, not a retrieval gap — the relevant record is reliably retrieved to rank 1–3; cleaning the focus set by score-gating and swapping to a bigger same-family model were both measured ineffective ([Decision 23](#decision-23-honest-eval-harness-for-the-llm-as-filter-path-focus-set-score-gating-rejected)). The remaining in-constraint lever (fine-tuning) is under Planned future work.
 
 ## Planned future work
 
 - **Incremental embedding indexing**: The `EncounterService` AOP hook already uses an incremental strategy (indexes only new/changed encounters), but other data types (`ObsService`, `ConditionService`, etc.) still use `indexPatient()` which deletes all embeddings for a patient and recomputes from scratch. A fully incremental approach would track which record maps to which embedding row across all data types and only add, update, or delete the specific embeddings affected. This matters for patients with large charts where AOP hooks fire frequently.
 - **Concept graph traversal**: Complement embedding search with OpenMRS concept relationship traversal to improve retrieval for queries involving related concepts (e.g., finding NSAID allergies when asking about ibuprofen).
+- **Fine-tune the small answer model on the relevance/abstention judgment**: [Decision 23](#decision-23-honest-eval-harness-for-the-llm-as-filter-path-focus-set-score-gating-rejected) found the residual drift to be the small model's clinical-relatedness ceiling, and that the only in-constraint lever left (no hardcoded taxonomy, no bigger model) is teaching the category signal as learned weights rather than a lookup table. Gated on extending the `eval/drift-metric` human gold into training/eval data.
 - **Pre-computed summaries**: Cache LLM-generated summaries for common query patterns (e.g., "current medications", "active problems") to reduce inference latency for frequently asked questions.
 - **Agent/tool-use pattern**: Enable multi-step reasoning where the LLM can request additional data or perform follow-up queries. Deferred until local models with reliable tool-use capabilities are available.
 - **Multimodal medical image interpretation**: Extend the pipeline to pass complex observations (X-rays, dermatology photos, ultrasounds, pathology slides, scanned documents) alongside text to multimodal LLMs like MedGemma 1.5 4B. The main changes are: extend `ObsTextSerializer` to handle `ValueComplex` obs, add an optional image field to `SerializedRecord`, and update `LlmProvider`/`LlmEngine` implementations to construct multimodal content arrays (text + base64 image blocks) for the OpenAI-compatible `/chat/completions` API. Both engines already speak this protocol — the embedded llama-server supports multimodal via libmtmd, and remote backends (vLLM, OpenAI, Anthropic) accept the same content-array format. No new serializers are needed — complex obs are still observations.
