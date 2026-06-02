@@ -540,6 +540,20 @@ With pre-filtering disabled, the LLM sees the full patient chart. It will not mi
 
 The mitigation is the same for both modes: **never present LLM output as clinical fact**. The module should always show the source records alongside the LLM's answer so the clinician can verify. The full-chart mode actually makes this easier — since there is no retrieval step, every record the LLM saw is known and can be cited. With pre-filtering, the clinician must additionally trust that the retrieval step found the right records.
 
+### Focus-hint retrieval mode (querystore + `preFilter=true`)
+
+The `preFilter=true` failure mode above (hallucinating from missing context) applies to the **legacy** pre-filter path — `chartsearchai.querystore.enabled=false`, which still trims the LLM input to the top-K retrieved records. When querystore is enabled (the default), `preFilter=true` no longer trims the input. Instead `QueryStoreChartBuilder.build` always fetches the full chart via `getPatientChart`, and additionally calls `searchByPatient` for the top-K hit UUIDs. `PatientChartSerializer` maps those UUIDs to their 1-based indices in the rendered chart, and `LlmProvider.buildUserMessage` inserts a short focus-hint line between the records and the question:
+
+```
+Records ranked by similarity to the query: 3, 7, 12.
+```
+
+with the instruction to use them as a starting point, also include other on-topic records, and not cite records about unrelated clinical topics (`v2` hint phrasing, calibrated on a 4-patient × 10-query rubric: 40/40 on-topic, neutral net per-query verdicts, no hallucinations). The motivation is KV-cache reuse, not retrieval quality: because the bulk records section is now a function of the patient only, the prompt prefix is byte-identical across questions and llama-server reuses ~98% of the prefill (vs ~33% for the old top-K-only prompt), dropping warm distinct-query LLM time from 7–12 s to 1–3 s for short answers on local Gemma E4B. A `searchByPatient` failure degrades to a no-hint full-chart answer rather than blocking. This also makes warmup viable on this path (see the warmup note later in this decision).
+
+Because focus-hint mode does **not** trim the input, its hallucination profile is the full-chart one (over-interpreting context), not the missing-context one — the negative-reasoning safety of full-chart mode is retained while still steering the LLM toward the retrieval hits.
+
+**Abstention grounding.** The querystore focus path has no relevance gate, so the hint list is always non-empty — the K nearest neighbours — even when nothing in the chart is about the query. An earlier "Records ranked as *most relevant*" label asserted a relevance the ranking never established and overrode the system prompt's abstention guidance (e.g. "Is she in any programs?" listing conditions for a patient with no programs). The fix is grounding-only, no retrieval change: the label is worded "ranked by similarity" and carries an explicit escape — *"Similarity does not guarantee relevance: if none of these records are actually about the query, answer that no relevant records were found and cite nothing."* — and the system-prompt few-shot demonstrates abstaining despite a non-empty ranked list. The label is shared between the live prompt and the few-shot via a single `FOCUS_HINT_LABEL` constant so they cannot drift, preserving the byte-identical KV-cache prefix.
+
 ### Source citations
 
 Source citations are straightforward because we control exactly what the LLM sees. Each serialized record is numbered sequentially before being included in the prompt (sorted most recent first):
@@ -561,6 +575,8 @@ Example LLM output:
 ```
 
 On the Java side, each citation number maps back to a `resource_type` + `resource_uuid` pair maintained in an ordered list (`RecordMapping`) during prompt construction. The UI can then link each citation directly to the source record in OpenMRS, allowing the clinician to verify every claim with one click.
+
+The returned `references` array is the **union** of the structured `citations` array and the inline `[N]` markers parsed from the answer prose, restricted to indices that map to a real `RecordMapping`. Small models occasionally cite a record inline but omit it from the structured array (observed on the demo: `[64] Dental caries` cited in prose but absent from `citations`), which would leave the inline marker dead-linked in the UI. Taking the union of both sources closes that gap; it reproduces prior behavior on every existing eval case (inline markers were historically a subset of the structured array) and only adds the previously-missing direction. The prose is never rewritten, and unmapped indices are still dropped and logged. `extractCitedReferences` performs this reconciliation and both call sites (`search` and `searchStreaming`) pass the answer text.
 
 As a safety net, any slash-separated citations that small LLMs occasionally produce in the answer text (e.g., `[5/12]`) are normalized to `[5], [12]` before returning to the user. This is cosmetic only — the authoritative citations come from the structured `citations` array.
 
@@ -629,7 +645,7 @@ The model path is configured via the `chartsearchai.llm.modelFilePath` global pr
 
 Inference uses temperature 0.0 with greedy decoding, which is deterministic at the sampler level for a fixed prompt. KV cache reuse is enabled (`cache_prompt: true` plus `--cache-reuse 256`) so repeat queries on the same patient pay only the new question's prefill cost — typically an order-of-magnitude latency win on follow-up questions, since the system prompt and chart text are byte-identical between turns.
 
-The same KV cache also lets the *first* query on a patient be fast: when the chart is opened, the frontend calls `POST /ws/rest/v1/chartsearchai/warmup` and the module sends a fire-and-forget prefill request (system prompt + serialized chart, empty trailing question, `max_tokens=1`) to llama-server. By the time the clinician types their first real question, the chart is already in the KV cache. Gated by `chartsearchai.warmupEnabled` (default `true`). It is a no-op when the engine is remote (remote providers manage their own caching) and when `chartsearchai.embedding.preFilter` is `true` (the prompt prefix varies per query, so there is no stable prefix to prime). Stale-skip logic in `WarmupExecutor` drops queued warmups for patients the user has already navigated away from.
+The same KV cache also lets the *first* query on a patient be fast: when the chart is opened, the frontend calls `POST /ws/rest/v1/chartsearchai/warmup` and the module sends a fire-and-forget prefill request (system prompt + serialized chart, empty trailing question, `max_tokens=1`) to llama-server. By the time the clinician types their first real question, the chart is already in the KV cache. Gated by `chartsearchai.warmupEnabled` (default `true`). It is a no-op when the engine is remote (remote providers manage their own caching). It runs whenever the chart prefix is stable across queries: full-chart mode (`preFilter=false`) and focus-hint mode (`preFilter=true` **with** querystore, which sends the full chart plus a trailing hint line — see the focus-hint retrieval mode subsection earlier in this decision). The single mode where it is skipped is `preFilter=true` **without** querystore, where the legacy pipeline filters records inline so the prompt prefix varies per query and there is no stable prefix to prime. The decision is centralized in `LlmInferenceService.shouldRunWarmup(preFilterEnabled, queryStoreEnabled)`, which returns `!preFilterEnabled || queryStoreEnabled`. Stale-skip logic in `WarmupExecutor` drops queued warmups for patients the user has already navigated away from.
 
 Model file paths are resolved relative to the OpenMRS application data directory. Path traversal (`..`) is rejected and the resolved path is verified to stay within the data directory, preventing an admin from accidentally (or maliciously) pointing the module at arbitrary files on the filesystem.
 
@@ -800,7 +816,7 @@ POST /ws/rest/v1/chartsearchai/warmup
 }
 ```
 
-Pre-warms the LLM prompt cache for a patient's chart so the first AI query on that patient skips full prefill cost. The frontend hits this when a patient chart is opened. Returns `202 Accepted` immediately; the warmup runs on a background daemon thread. Requires the same `AI Query Patient Data` privilege as the search endpoints. No-op when the engine is remote and when `chartsearchai.embedding.preFilter` is `true`. Disabled globally by setting `chartsearchai.warmupEnabled=false`.
+Pre-warms the LLM prompt cache for a patient's chart so the first AI query on that patient skips full prefill cost. The frontend hits this when a patient chart is opened. Returns `202 Accepted` immediately; the warmup runs on a background daemon thread. Requires the same `AI Query Patient Data` privilege as the search endpoints. No-op when the engine is remote; otherwise it runs whenever the chart prefix is stable (full-chart mode, or focus-hint mode where `preFilter=true` is paired with querystore — see the warmup discussion under Decision 10), skipping only the legacy `preFilter=true` without querystore. Disabled globally by setting `chartsearchai.warmupEnabled=false`.
 
 #### Feedback endpoint
 
@@ -822,6 +838,17 @@ GET /ws/rest/v1/chartsearchai/auditlog?patient=...&user=...&fromDate=...&toDate=
 ```
 
 Requires the `View AI Audit Logs` privilege. All query parameters are optional. `fromDate` and `toDate` are epoch milliseconds. Returns paginated results ordered by most recent first, with a `totalCount` for pagination.
+
+### Error and status-code mapping
+
+The controller maps failures to proper HTTP statuses with clean JSON bodies (`{"error": "..."}`), via `@ExceptionHandler` methods, rather than letting them bubble up. Without these handlers the webservices.rest framework serializes a thrown exception as **HTTP 200 carrying a full stack trace** — both a misleading status and an information leak.
+
+- **400 Bad Request** — missing/blank `question`, a question that fails the prompt-injection sanitizer, or a malformed JSON body (`handleBadRequest` on `HttpMessageNotReadableException`).
+- **401 Unauthorized / 403 Forbidden** — `handleAuthFailure` catches both `ContextAuthenticationException` (thrown by each endpoint's up-front `Context.requirePrivilege` gate, since this controller authorizes programmatically rather than with `@Authorized`) and `APIAuthenticationException` (defense-in-depth, so an authorization failure raised by any downstream `@Authorized` service call still surfaces correctly rather than falling to the catch-all). It returns **401** when the caller is unauthenticated (`Context.isAuthenticated()` is false → "Authentication required") and **403** when authenticated but lacking the privilege ("Insufficient privileges").
+- **404 Not Found** — unknown patient UUID, unknown user (audit-log filter), or unknown question id (feedback).
+- **413 Payload Too Large** — patient chart exceeds the LLM context window.
+- **503 Service Unavailable** — the LLM engine is unreachable.
+- **500 Internal Server Error** — last-resort `handleUnexpected(Exception)` returns a clean "Internal error" body (logging the real exception server-side) instead of the framework's default 200 + stack trace. The more specific handlers take precedence; the streaming endpoint handles its own post-commit errors internally, so this only sees pre-stream failures there.
 
 ### Guardrails
 
